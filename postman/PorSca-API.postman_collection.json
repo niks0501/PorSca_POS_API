@@ -1,0 +1,561 @@
+{
+  "info": {
+    "name": "PorSca API v1",
+    "description": "Repeatable backend contract checks. Run against a freshly seeded local or staging API. Never commit real tokens or webhook secrets.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {"key": "idempotency_key", "value": ""}
+  ],
+  "event": [{"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+    "// P1 env guard: fail fast on placeholder secrets or missing credentials before any stateful request fires.",
+    "var name = pm.info.requestName;",
+    "var adminPassword = pm.environment.get('admin_password') || '';",
+    "var cashierPassword = pm.environment.get('cashier_password') || '';",
+    "var webhookSecret = pm.environment.get('webhook_secret') || '';",
+    "var token = pm.environment.get('token') || '';",
+    "function isPlaceholder(v) { return !v || v.indexOf('<set-from') !== -1 || v.indexOf('<stable-') !== -1 || v.indexOf('CHANGE_ME') !== -1; }",
+    "function haltRun() { postman.setNextRequest(null); if (pm.execution && typeof pm.execution.skipRequest === 'function') { pm.execution.skipRequest(); } }",
+    "if (isPlaceholder(adminPassword) || isPlaceholder(cashierPassword) || isPlaceholder(webhookSecret)) {",
+    "  pm.test('env guard: admin_password, cashier_password and webhook_secret must be real values, not placeholders', function () { throw new Error('Refusing to run with placeholder admin_password/cashier_password/webhook_secret. See docs/TESTING.md.'); });",
+    "  haltRun();",
+    "} else if (name !== 'Auth - Login as admin' && name !== 'Health' && !token) {",
+    "  pm.test('env guard: missing auth token before stateful requests', function () { throw new Error('No auth token captured from login; refusing stateful request ' + name + '.'); });",
+    "  haltRun();",
+    "}"
+  ]}}],
+  "item": [
+    {
+      "name": "Health",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{base_url}}/health"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('health environment gate: ok status on the expected target', function () { pm.response.to.have.status(200); const data = pm.response.json().data; pm.expect(data.status).to.eql('ok'); pm.expect(data.database).to.eql('ok'); pm.expect(data.environment).to.eql(pm.environment.get('expected_environment')); pm.expect(data.paymongo_mode).to.eql(pm.environment.get('expected_paymongo_mode')); });",
+          "// Fail the whole run on environment/database/mode mismatch so a dev-vs-staging mixup stops here with zero stateful side effects.",
+          "var gateOk = false;",
+          "try {",
+          "  var data = pm.response.json().data;",
+          "  gateOk = pm.response.code === 200 && data.status === 'ok' && data.database === 'ok' && data.environment === pm.environment.get('expected_environment') && data.paymongo_mode === pm.environment.get('expected_paymongo_mode');",
+          "} catch (e) { gateOk = false; }",
+          "if (!gateOk) { postman.setNextRequest(null); }"
+        ]}}
+      ]
+    },
+    {
+      "name": "Auth - Login as admin",
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"email\": \"{{admin_email}}\",\n  \"password\": \"{{admin_password}}\",\n  \"device_name\": \"Postman\"\n}"},
+        "url": "{{base_url}}/auth/login"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('login returns an admin bearer token', function () { pm.response.to.have.status(200); const data = pm.response.json().data; pm.expect(data.token).to.be.a('string').and.not.empty; pm.expect(data.token_type).to.eql('Bearer'); pm.expect(data.user.role).to.eql('admin'); pm.environment.set('token', data.token); });",
+        "pm.sendRequest({ url: pm.environment.get('base_url') + '/auth/login', method: 'POST', header: { 'Content-Type': 'application/json' }, body: { mode: 'raw', raw: JSON.stringify({ email: pm.environment.get('cashier_email'), password: pm.environment.get('cashier_password'), device_name: 'Postman' }) } }, function (err, res) { if (!err && res && res.code === 200 && res.json().data && res.json().data.token) { pm.environment.set('cashier_token', res.json().data.token); } });"
+      ]}}]
+    },
+    {
+      "name": "Auth - Invalid credentials are rejected",
+      "request": {
+        "method": "POST",
+        "header": [{"key": "Content-Type", "value": "application/json"}],
+        "body": {"mode": "raw", "raw": "{\n  \"email\": \"{{invalid_login_email}}\",\n  \"password\": \"postman-invalid-credentials\",\n  \"device_name\": \"Postman invalid credentials\"\n}"},
+        "url": "{{base_url}}/auth/login"
+      },
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "pm.environment.set('invalid_login_email', 'postman-invalid-' + Date.now() + '@invalid.test');"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('invalid credentials are rejected', function () { pm.response.to.have.status(401); pm.expect(pm.response.json().error.code).to.eql('unauthorized'); });"
+        ]}}
+      ]
+    },
+    {
+      "name": "Auth - Missing token is rejected",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{base_url}}/products"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('missing bearer token is rejected', function () { pm.response.to.have.status(401); pm.expect(pm.response.json().error.code).to.eql('unauthorized'); });"
+      ]}}]
+    },
+    {
+      "name": "Products - create managed product",
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"name\": \"Postman Managed Product\",\n  \"barcode\": \"{{managed_product_barcode}}\",\n  \"category\": \"Beverage\",\n  \"price\": 17500,\n  \"stock\": 8,\n  \"reorder_level\": 2\n}"},
+        "url": "{{base_url}}/products"
+      },
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "// P1 repeatability: unique managed-product barcode per run so reruns never hit the 422 unique cliff.",
+          "var barcode = '48' + String(Date.now()).slice(-8) + Math.floor(Math.random() * 10);",
+          "var last = Number(barcode.slice(-1));",
+          "var editBarcode = barcode.slice(0, -1) + ((last + 1) % 10);",
+          "pm.environment.set('managed_product_barcode', barcode);",
+          "pm.environment.set('managed_product_barcode_edit', editBarcode);"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('product is created with authoritative stock', function () { pm.response.to.have.status(201); const data = pm.response.json().data; pm.expect(data.name).to.eql('Postman Managed Product'); pm.expect(data.barcode).to.eql(pm.environment.get('managed_product_barcode')); pm.expect(data.category).to.eql('Beverage'); pm.expect(data.stock.quantity).to.eql(8); pm.expect(data.stock.status).to.eql('in_stock'); pm.environment.set('managed_product_id', data.id); });"
+        ]}}
+      ]
+    },
+    {
+      "name": "Products - edit managed product",
+      "request": {
+        "method": "PATCH",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"name\": \"Postman Managed Product XL\",\n  \"barcode\": \"{{managed_product_barcode_edit}}\",\n  \"category\": \"Beverage\",\n  \"price\": 19900,\n  \"stock\": 11\n}"},
+        "url": "{{base_url}}/products/{{managed_product_id}}"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('product edit returns authoritative state', function () { pm.response.to.have.status(200); const data = pm.response.json().data; pm.expect(data.name).to.eql('Postman Managed Product XL'); pm.expect(data.barcode).to.eql(pm.environment.get('managed_product_barcode_edit')); pm.expect(data.price).to.eql(19900); pm.expect(data.stock.quantity).to.eql(11); });"
+      ]}}]
+    },
+    {
+      "name": "Products - update managed stock",
+      "request": {
+        "method": "PATCH",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"stock\": 9\n}"},
+        "url": "{{base_url}}/products/{{managed_product_id}}/stock"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('stock update returns authoritative state', function () { pm.response.to.have.status(200); const data = pm.response.json().data; pm.expect(data.stock.quantity).to.eql(9); pm.expect(data.stock.status).to.eql('in_stock'); pm.environment.set('managed_stock_before_sale', data.stock.quantity); });"
+      ]}}]
+    },
+    {
+      "name": "Products - invalid fields return 422",
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"name\": \"\",\n  \"barcode\": \"not-a-barcode\",\n  \"price\": -1,\n  \"stock\": -1\n}"},
+        "url": "{{base_url}}/products"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('invalid product fields return validation errors', function () { pm.response.to.have.status(422); const error = pm.response.json().error; pm.expect(error.code).to.eql('validation_error'); pm.expect(error.details).to.have.property('name'); pm.expect(error.details).to.have.property('barcode'); pm.expect(error.details).to.have.property('price'); pm.expect(error.details).to.have.property('stock'); });"
+      ]}}]
+    },
+    {
+      "name": "Sales - Cash sale",
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "pm.collectionVariables.set('cash_idempotency_key', 'postman-cash-' + Date.now());"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('cash sale completes from server totals', function () { pm.response.to.have.status(201); const data = pm.response.json().data; pm.expect(data.status).to.eql('completed'); pm.expect(data.payment_method).to.eql('cash'); pm.expect(data.total_amount).to.eql(39800); pm.expect(data.cash_received).to.eql(40000); pm.expect(data.change_amount).to.eql(200); pm.expect(data.items[0].unit_price).to.eql(19900); pm.environment.set('cash_sale_id', data.id); });",
+          "pm.sendRequest({ url: pm.environment.get('base_url') + '/inventory/' + pm.environment.get('managed_product_id'), method: 'GET', header: { 'Authorization': 'Bearer ' + pm.environment.get('token') } }, function (err, res) { pm.test('completed sale deducts the purchased stock once', function () { pm.expect(err || null).to.be.null; pm.expect(res.code).to.eql(200); const quantity = res.json().data.quantity; pm.expect(quantity).to.eql(Number(pm.environment.get('managed_stock_before_sale')) - 2); pm.environment.set('cash_sale_stock_after', quantity); }); });"
+        ]}}
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Idempotency-Key", "value": "{{cash_idempotency_key}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"payment_method\": \"cash\",\n  \"cash_received\": 40000,\n  \"total\": 1,\n  \"items\": [{\"product_id\": {{managed_product_id}}, \"quantity\": 2, \"unit_price\": 1}]\n}"},
+        "url": "{{base_url}}/sales/checkout"
+      }
+    },
+    {
+      "name": "Sales - Cash sale retry",
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('cash sale retry is idempotent', function () { pm.response.to.have.status(200); const data = pm.response.json().data; pm.expect(data.id).to.eql(Number(pm.environment.get('cash_sale_id'))); pm.expect(data.total_amount).to.eql(39800); pm.expect(data.change_amount).to.eql(200); });",
+        "pm.sendRequest({ url: pm.environment.get('base_url') + '/inventory/' + pm.environment.get('managed_product_id'), method: 'GET', header: { 'Authorization': 'Bearer ' + pm.environment.get('token') } }, function (err, res) { pm.test('idempotent retry does not deduct stock again', function () { pm.expect(err || null).to.be.null; pm.expect(res.code).to.eql(200); pm.expect(res.json().data.quantity).to.eql(Number(pm.environment.get('cash_sale_stock_after'))); }); });"
+      ]}}],
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Idempotency-Key", "value": "{{cash_idempotency_key}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"payment_method\": \"cash\",\n  \"cash_received\": 40000,\n  \"total\": 999999,\n  \"items\": [{\"product_id\": {{managed_product_id}}, \"quantity\": 2}]\n}"},
+        "url": "{{base_url}}/sales/checkout"
+      }
+    },
+    {
+      "name": "Sales - Stock-short sale is rejected",
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "pm.collectionVariables.set('short_stock_key', 'postman-short-stock-' + Date.now());"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('insufficient stock is rejected without a sale', function () { pm.expect([409, 422]).to.include(pm.response.code); const error = pm.response.json().error; pm.expect(error.code).to.eql('insufficient_stock'); });",
+          "pm.sendRequest({ url: pm.environment.get('base_url') + '/inventory/' + pm.environment.get('managed_product_id'), method: 'GET', header: { 'Authorization': 'Bearer ' + pm.environment.get('token') } }, function (err, res) { pm.test('stock-short sale leaves inventory unchanged', function () { pm.expect(err || null).to.be.null; pm.expect(res.code).to.eql(200); pm.expect(res.json().data.quantity).to.eql(Number(pm.environment.get('cash_sale_stock_after'))); }); });"
+        ]}}
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Idempotency-Key", "value": "{{short_stock_key}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"payment_method\": \"cash\",\n  \"cash_received\": 999999,\n  \"items\": [{\"product_id\": {{managed_product_id}}, \"quantity\": 8}]\n}"},
+        "url": "{{base_url}}/sales/checkout"
+      }
+    },
+    {
+      "name": "Sales - Cash sale history",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/sales/{{cash_sale_id}}"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('completed cash sale is queryable', function () { pm.response.to.have.status(200); const data = pm.response.json().data; pm.expect(data.id).to.eql(Number(pm.environment.get('cash_sale_id'))); pm.expect(data.status).to.eql('completed'); pm.expect(data.payment_method).to.eql('cash'); pm.expect(data.items.length).to.eql(1); pm.expect(data.total_amount).to.eql(39800); pm.expect(data.cash_received).to.eql(40000); pm.expect(data.change_amount).to.eql(200); pm.expect(data.change_amount).to.eql(data.cash_received - data.total_amount); });"
+      ]}}]
+    },
+    {
+      "name": "Products - Cashier create is forbidden",
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{cashier_token}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"name\": \"Postman Forbidden Probe\",\n  \"barcode\": \"4800000000997\",\n  \"category\": \"Beverage\",\n  \"price\": 1000,\n  \"stock\": 1,\n  \"reorder_level\": 1\n}"},
+        "url": "{{base_url}}/products"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('cashier cannot manage the catalog', function () { pm.expect(pm.environment.get('cashier_token'), 'cashier login via cashier_email/cashier_password').to.be.a('string').and.not.empty; pm.response.to.have.status(403); pm.expect(pm.response.json().error.code).to.eql('forbidden'); });"
+      ]}}]
+    },
+    {
+      "name": "Sales - Cash below total is rejected",
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "pm.collectionVariables.set('short_cash_key', 'postman-short-cash-' + Date.now());"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('insufficient cash is rejected', function () { pm.response.to.have.status(422); const err = pm.response.json().error; pm.expect(err.code).to.eql('insufficient_cash'); pm.expect(err.details).to.have.property('cash_received'); });",
+          "pm.sendRequest({ url: pm.environment.get('base_url') + '/inventory/' + pm.environment.get('managed_product_id'), method: 'GET', header: { 'Authorization': 'Bearer ' + pm.environment.get('token') } }, function (err, res) { pm.test('rejected sale leaves managed stock at 7', function () { pm.expect(err || null).to.be.null; pm.expect(res.code).to.eql(200); pm.expect(res.json().data.quantity).to.eql(7); }); });"
+        ]}}
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Idempotency-Key", "value": "{{short_cash_key}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"payment_method\": \"cash\",\n  \"cash_received\": 100,\n  \"items\": [{\"product_id\": {{managed_product_id}}, \"quantity\": 2}]\n}"},
+        "url": "{{base_url}}/sales/checkout"
+      }
+    },
+    {
+      "name": "Sales - Unknown product is rejected",
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "pm.collectionVariables.set('unknown_product_key', 'postman-unknown-' + Date.now());"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('unknown product is rejected', function () { pm.response.to.have.status(422); pm.expect(pm.response.json().error.code).to.eql('validation_error'); });"
+        ]}}
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Idempotency-Key", "value": "{{unknown_product_key}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"payment_method\": \"cash\",\n  \"cash_received\": 100000,\n  \"items\": [{\"product_id\": 999999999, \"quantity\": 1}]\n}"},
+        "url": "{{base_url}}/sales/checkout"
+      }
+    },
+    {
+      "name": "Products - catalog",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/products"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('products are returned with stock state', function () { pm.response.to.have.status(200); const items = pm.response.json().data.items; pm.expect(items.length).to.be.above(0); pm.expect(items[0]).to.have.property('barcode'); pm.expect(items[0].stock).to.have.property('status'); });",
+        "const items = pm.response.json().data.items;",
+        "const rice = items.find(function (item) { return item.sku === 'RICE-001'; });",
+        "const coffee = items.find(function (item) { return item.sku === 'COFFEE-001'; });",
+        "const soap = items.find(function (item) { return item.sku === 'SOAP-001'; });",
+        "const water = items.find(function (item) { return item.sku === 'WATER-001'; });",
+        "pm.expect(rice, 'seeded rice product').to.not.be.undefined; pm.expect(coffee, 'seeded coffee product').to.not.be.undefined; pm.expect(soap, 'seeded soap product').to.not.be.undefined; pm.expect(water, 'seeded water product').to.not.be.undefined;",
+        "pm.expect(rice.barcode).to.eql(pm.environment.get('product_barcode')); pm.expect(coffee.barcode).to.eql(pm.environment.get('coffee_barcode')); pm.expect(soap.barcode).to.eql(pm.environment.get('soap_barcode')); pm.expect(water.barcode).to.eql(pm.environment.get('water_barcode'));",
+        "pm.test('seeded catalog prices are pinned', function () { pm.expect(rice.price).to.eql(32000); pm.expect(coffee.price).to.eql(18500); pm.expect(soap.price).to.eql(7500); pm.expect(water.price).to.eql(3500); });",
+        "pm.environment.set('product_id', rice.id); pm.environment.set('product_barcode', rice.barcode); pm.environment.set('out_of_stock_product_id', soap.id);"      ]}}]
+    },
+    {
+      "name": "Products - name search",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/products?search=coffee"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('name search finds coffee', function () { pm.response.to.have.status(200); const items = pm.response.json().data.items; pm.expect(items.length).to.eql(1); pm.expect(items[0].name).to.contain('Coffee'); });"
+      ]}}]
+    },
+    {
+      "name": "Products - name search empty",
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "pm.environment.set('empty_search_term', 'postman-no-match-' + Date.now());"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('name search with no matches returns an empty result', function () { pm.response.to.have.status(200); const data = pm.response.json().data; pm.expect(data.items).to.be.an('array'); pm.expect(data.items.length).to.eql(0); pm.expect(data.pagination.total).to.eql(0); });"
+        ]}}
+      ],
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/products?search={{empty_search_term}}"
+      }
+    },
+    {
+      "name": "Products - barcode lookup",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/products/barcode/{{product_barcode}}"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('barcode lookup returns product', function () { pm.response.to.have.status(200); const data = pm.response.json().data; pm.expect(data.sku).to.eql('RICE-001'); pm.expect(data.barcode).to.eql(pm.environment.get('product_barcode')); });"
+      ]}}]
+    },
+    {
+      "name": "Products - unknown barcode",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/products/barcode/0000000000000"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('unknown barcode is explicit', function () { pm.response.to.have.status(404); pm.expect(pm.response.json().error.code).to.eql('not_found'); });"
+      ]}}]
+    },
+    {
+      "name": "Inventory - low and out-of-stock states",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/inventory?low_stock=true"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('inventory filter returns low and out states', function () { pm.response.to.have.status(200); const items = pm.response.json().data.items; pm.expect(items.some(function (item) { return item.status === 'low_stock' && item.low_stock === true; })).to.eql(true); pm.expect(items.some(function (item) { return item.status === 'out_of_stock' && item.out_of_stock === true && item.quantity === 0; })).to.eql(true); });"
+      ]}}]
+    },
+    {
+      "name": "Inventory - out-of-stock product",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/inventory/{{out_of_stock_product_id}}"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('out-of-stock lookup is consistent', function () { pm.response.to.have.status(200); const data = pm.response.json().data; pm.expect(data.quantity).to.eql(0); pm.expect(data.status).to.eql('out_of_stock'); pm.expect(data.out_of_stock).to.eql(true); });"
+      ]}}]
+    },
+    {
+      "name": "Sales - Checkout (creates QR Ph practice payment)",
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "pm.collectionVariables.set('idempotency_key', 'postman-' + Date.now());"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('checkout is pending', function () { pm.response.to.have.status(201); pm.expect(pm.response.json().data.status).to.eql('pending'); });",
+          "pm.environment.set('payment_id', pm.response.json().data.id);",
+          "pm.environment.set('provider_payment_id', pm.response.json().data.provider_payment_id);"
+        ]}}
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Idempotency-Key", "value": "{{idempotency_key}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"items\": [{\"product_id\": {{product_id}}, \"quantity\": 1}]\n}"},
+        "url": "{{base_url}}/sales/checkout"
+      }
+    },
+    {
+      "name": "Payments - Get pending payment",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/payments/{{payment_id}}"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('payment can be read', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().data.id).to.eql(Number(pm.environment.get('payment_id'))); });"
+      ]}}]
+    },
+    {
+      "name": "Webhooks - Mark payment paid",
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "const body = { data: { id: 'evt-postman-' + Date.now(), type: 'event', attributes: { type: 'payment.paid', livemode: false, data: { id: pm.environment.get('provider_payment_id'), type: 'payment', attributes: { payment_intent_id: pm.environment.get('provider_payment_id'), status: 'paid', livemode: false } } } } };",
+          "const raw = JSON.stringify(body);",
+          "const timestamp = Math.floor(Date.now() / 1000);",
+          "pm.environment.set('webhook_body', raw);",
+          "pm.environment.set('webhook_signature', 't=' + timestamp + ',te=' + CryptoJS.HmacSHA256(timestamp + '.' + raw, pm.environment.get('webhook_secret')).toString(CryptoJS.enc.Hex));"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('practice fixture cannot be marked paid by webhook', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().data.payment.status).to.eql('pending'); pm.expect(pm.response.json().data.payment.sale_id).to.be.null; });"
+        ]}}
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Paymongo-Signature", "value": "{{webhook_signature}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{{webhook_body}}"},
+        "url": "{{base_url}}/webhooks/paymongo"
+      }
+    },
+    {
+      "name": "Webhooks - Invalid signature",
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Paymongo-Signature", "value": "0000000000000000000000000000000000000000000000000000000000000000"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{{webhook_body}}"},
+        "url": "{{base_url}}/webhooks/paymongo"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('invalid webhook signature is rejected', function () { pm.response.to.have.status(401); });"
+      ]}}]
+    },
+    {
+      "name": "Webhooks - Duplicate paid event",
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Paymongo-Signature", "value": "{{webhook_signature}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{{webhook_body}}"},
+        "url": "{{base_url}}/webhooks/paymongo"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('unconfirmed practice webhook remains retryable', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().data.payment.status).to.eql('pending'); pm.expect(pm.response.json().data.duplicate).to.eql(false); });"
+      ]}}]
+    },
+    {
+      "name": "Sales - Checkout failed-state practice payment",
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "pm.collectionVariables.set('failed_idempotency_key', 'postman-failed-' + Date.now());"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('failed-state payment starts pending', function () { pm.response.to.have.status(201); pm.expect(pm.response.json().data.status).to.eql('pending'); pm.environment.set('failed_payment_id', pm.response.json().data.id); pm.environment.set('failed_provider_payment_id', pm.response.json().data.provider_payment_id); });",
+          "pm.sendRequest({ url: pm.environment.get('base_url') + '/inventory/' + pm.environment.get('product_id'), method: 'GET', header: { 'Authorization': 'Bearer ' + pm.environment.get('token') } }, function (err, res) { pm.test('failed payment stock baseline is readable', function () { pm.expect(err || null).to.be.null; pm.expect(res.code).to.eql(200); pm.environment.set('failed_webhook_stock_before', res.json().data.quantity); }); });"
+        ]}}
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Idempotency-Key", "value": "{{failed_idempotency_key}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\n  \"items\": [{\"product_id\": {{product_id}}, \"quantity\": 1}]\n}"},
+        "url": "{{base_url}}/payments"
+      }
+    },
+    {
+      "name": "Webhooks - Mark failed payment",
+      "event": [
+        {"listen": "prerequest", "script": {"type": "text/javascript", "exec": [
+          "const body = { data: { id: 'evt-postman-failed-' + Date.now(), type: 'event', attributes: { type: 'payment.failed', livemode: false, data: { id: pm.environment.get('failed_provider_payment_id'), type: 'payment', attributes: { payment_intent_id: pm.environment.get('failed_provider_payment_id'), status: 'failed', livemode: false } } } } };",
+          "const raw = JSON.stringify(body);",
+          "const timestamp = Math.floor(Date.now() / 1000);",
+          "pm.environment.set('failed_webhook_body', raw);",
+          "pm.environment.set('failed_webhook_signature', 't=' + timestamp + ',te=' + CryptoJS.HmacSHA256(timestamp + '.' + raw, pm.environment.get('webhook_secret')).toString(CryptoJS.enc.Hex));"
+        ]}},
+        {"listen": "test", "script": {"type": "text/javascript", "exec": [
+          "pm.test('failed webhook is non-destructive', function () { pm.response.to.have.status(200); const data = pm.response.json().data.payment; pm.expect(data.status).to.eql('pending'); pm.expect(data.sale_id).to.be.null; });",
+          "pm.sendRequest({ url: pm.environment.get('base_url') + '/inventory/' + pm.environment.get('product_id'), method: 'GET', header: { 'Authorization': 'Bearer ' + pm.environment.get('token') } }, function (err, res) { pm.test('failed webhook leaves stock unchanged', function () { pm.expect(err || null).to.be.null; pm.expect(res.code).to.eql(200); pm.expect(res.json().data.quantity).to.eql(Number(pm.environment.get('failed_webhook_stock_before'))); }); });"
+        ]}}
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Paymongo-Signature", "value": "{{failed_webhook_signature}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{{failed_webhook_body}}"},
+        "url": "{{base_url}}/webhooks/paymongo"
+      }
+    },
+    {
+      "name": "Payments - Get paid payment",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/payments/{{payment_id}}"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('practice payment stays pending', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().data.status).to.eql('pending'); });"
+      ]}}]
+    },
+    {
+      "name": "Sales",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/sales"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('sales history includes completed sales', function () { pm.response.to.have.status(200); const items = pm.response.json().data.items; pm.expect(items.length).to.be.above(0); pm.expect(items.some(function (item) { return item.id === Number(pm.environment.get('cash_sale_id')) && item.status === 'completed'; })).to.eql(true); const cashSales = items.filter(function (item) { return item.payment_method === 'cash' && item.status === 'completed'; }); pm.expect(cashSales.length).to.eql(1); pm.expect(cashSales[0].total_amount).to.eql(39800); pm.expect(cashSales[0].change_amount).to.eql(cashSales[0].cash_received - cashSales[0].total_amount); });"
+      ]}}]
+    },
+    {
+      "name": "Transactions",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/transactions?payment_id={{payment_id}}"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('practice payment ledger holds only its creation entry', function () { pm.response.to.have.status(200); const items = pm.response.json().data.items; pm.expect(items.length).to.eql(1); pm.expect(items[0].type).to.eql('payment_created'); pm.expect(items[0].status).to.eql('pending'); });"
+      ]}}]
+    },
+    {
+      "name": "Transactions - Cash sale history",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{base_url}}/transactions?sale_id={{cash_sale_id}}"
+      },
+      "event": [{"listen": "test", "script": {"type": "text/javascript", "exec": [
+        "pm.test('cash sale ledger is queryable', function () { pm.response.to.have.status(200); const items = pm.response.json().data.items; pm.expect(items.length).to.eql(1); pm.expect(items[0].type).to.eql('cash_sale'); pm.expect(items[0].status).to.eql('completed'); pm.expect(items[0].amount).to.eql(39800); });"
+      ]}}]
+    },
+    {"name":"Checkout V3 - durable local workflow","description":"V3 API contract checks. Local sandbox fixture remains pending; no provider outcome is fabricated.","item":[{"name":"V3 - checkout session","request":{"method":"GET","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"}],"url":"{{base_url}}/checkout-session"},"event":[{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('session identifies V3 contract',function(){pm.response.to.have.status(200);pm.expect(pm.response.json().data.contractVersion).to.eql('porsca-mobile-api-v3');});"]}}]},{"name":"V3 - unknown checkout is not found","request":{"method":"GET","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"}],"url":"{{base_url}}/checkouts/00000000-0000-4000-8000-000000000000"},"event":[{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('unknown checkout returns 404',function(){pm.response.to.have.status(404);});"]}}]},{"name":"V3 - create cash checkout","request":{"method":"POST","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"},{"key":"Content-Type","value":"application/json"},{"key":"Idempotency-Key","value":"{{key}}"}],"url":"{{base_url}}/checkouts","body":{"mode":"raw","raw":"{\"items\":[{\"productId\":1,\"quantity\":1}]}"}},"event":[{"listen":"prerequest","script":{"type":"text/javascript","exec":["pm.environment.set('v3_cash_create_key','postman-v3-create-cash-'+Date.now());pm.environment.set('key',pm.environment.get('v3_cash_create_key'));"]}},{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('server creates authoritative quote',function(){pm.response.to.have.status(201);let d=pm.response.json().data;let q=d.items.reduce(function(s,i){return s+i.quantity*i.unitPriceCentavos;},0);pm.expect(d.amountCentavos).to.eql(q);pm.environment.set('v3_cash_checkout_id',d.id);pm.environment.set('v3_cash_revision',d.revision);pm.environment.set('v3_cash_amount',d.amountCentavos);});"]}}]},{"name":"V3 - create retry","request":{"method":"POST","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"},{"key":"Content-Type","value":"application/json"},{"key":"Idempotency-Key","value":"{{v3_cash_create_key}}"}],"url":"{{base_url}}/checkouts","body":{"mode":"raw","raw":"{\"items\":[{\"productId\":1,\"quantity\":1}]}"}},"event":[{"listen":"prerequest","script":{"type":"text/javascript","exec":["pm.environment.set('key',pm.environment.get('v3_cash_create_key'));"]}},{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('idempotent create returns same resource',function(){pm.response.to.have.status(200);pm.expect(pm.response.json().data.id).to.eql(pm.environment.get('v3_cash_checkout_id'));});"]}}]},{"name":"V3 - discover checkouts","request":{"method":"GET","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"}],"url":"{{base_url}}/checkouts"},"event":[{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('checkout appears in discovery',function(){pm.response.to.have.status(200);pm.expect(pm.response.json().data.items.some(x=>x.id===pm.environment.get('v3_cash_checkout_id'))).to.eql(true);});"]}}]},{"name":"V3 - inspect checkout","request":{"method":"GET","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"}],"url":"{{base_url}}/checkouts/{{v3_cash_checkout_id}}"},"event":[{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('detail returns quote',function(){pm.response.to.have.status(200);pm.expect(pm.response.json().data.amountCentavos).to.eql(Number(pm.environment.get('v3_cash_amount')));let d=pm.response.json().data;let q=d.items.reduce(function(s,i){return s+i.quantity*i.unitPriceCentavos;},0);pm.expect(d.amountCentavos).to.eql(q);});"]}}]},{"name":"V3 - accept cash tender","request":{"method":"POST","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"},{"key":"Content-Type","value":"application/json"},{"key":"Idempotency-Key","value":"{{key}}"}],"url":"{{base_url}}/checkouts/{{v3_cash_checkout_id}}/cash","body":{"mode":"raw","raw":"{\"revision\":{{v3_cash_revision}},\"acceptedAmountCentavos\":{{v3_cash_amount}},\"cashReceivedCentavos\":{{v3_cash_amount}}}"}},"event":[{"listen":"prerequest","script":{"type":"text/javascript","exec":["pm.environment.set('key','postman-v3-cash-'+Date.now());"]}},{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('cash atomically completes sale',function(){pm.response.to.have.status(201);let d=pm.response.json().data;pm.expect(d.state).to.eql('completed');pm.expect(d.sale.method).to.eql('cash');pm.expect(d.sale.amountCentavos).to.eql(Number(pm.environment.get('v3_cash_amount')));pm.expect(d.sale.cashReceivedCentavos).to.eql(Number(pm.environment.get('v3_cash_amount')));pm.expect(d.sale.changeAmountCentavos).to.eql(0);pm.environment.set('v3_cash_sale_id',d.sale.id);pm.environment.set('v3_cash_key',pm.environment.get('key'));});"]}}]},{"name":"V3 - replay cash tender","request":{"method":"POST","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"},{"key":"Content-Type","value":"application/json"},{"key":"Idempotency-Key","value":"{{key}}"}],"url":"{{base_url}}/checkouts/{{v3_cash_checkout_id}}/cash","body":{"mode":"raw","raw":"{\"revision\":{{v3_cash_revision}},\"acceptedAmountCentavos\":{{v3_cash_amount}},\"cashReceivedCentavos\":{{v3_cash_amount}}}"}},"event":[{"listen":"prerequest","script":{"type":"text/javascript","exec":["pm.environment.set('key',pm.environment.get('v3_cash_key'));"]}},{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('tender retry returns original sale',function(){pm.response.to.have.status(200);pm.expect(pm.response.json().data.sale.id).to.eql(Number(pm.environment.get('v3_cash_sale_id')));});"]}}]},{"name":"V3 - list cash attempts","request":{"method":"GET","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"}],"url":"{{base_url}}/checkouts/{{v3_cash_checkout_id}}/attempts"},"event":[{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('attempt list is available',function(){pm.response.to.have.status(200);pm.expect(pm.response.json().data.items).to.be.an('array');});"]}}]},{"name":"V3 - create QR checkout","request":{"method":"POST","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"},{"key":"Content-Type","value":"application/json"},{"key":"Idempotency-Key","value":"{{key}}"}],"url":"{{base_url}}/checkouts","body":{"mode":"raw","raw":"{\"items\":[{\"productId\":2,\"quantity\":1}]}"}},"event":[{"listen":"prerequest","script":{"type":"text/javascript","exec":["pm.environment.set('key','postman-v3-create-qr-'+Date.now());"]}},{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('QR quote created',function(){pm.response.to.have.status(201);let d=pm.response.json().data;let q=d.items.reduce(function(s,i){return s+i.quantity*i.unitPriceCentavos;},0);pm.expect(d.amountCentavos).to.eql(q);pm.environment.set('v3_qr_checkout_id',d.id);pm.environment.set('v3_qr_revision',d.revision);pm.environment.set('v3_qr_amount',d.amountCentavos);});"]}}]},{"name":"V3 - start local QR attempt","request":{"method":"POST","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"},{"key":"Content-Type","value":"application/json"},{"key":"Idempotency-Key","value":"{{key}}"}],"url":"{{base_url}}/checkouts/{{v3_qr_checkout_id}}/attempts","body":{"mode":"raw","raw":"{\"revision\":{{v3_qr_revision}},\"acceptedAmountCentavos\":{{v3_qr_amount}}}"}},"event":[{"listen":"prerequest","script":{"type":"text/javascript","exec":["pm.environment.set('key','postman-v3-qr-'+Date.now());"]}},{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('fixture remains unresolved with reservation',function(){pm.response.to.have.status(201);let d=pm.response.json().data;pm.expect(d.state).to.eql('payment_unresolved');pm.expect(d.attempts[0].reservation.state).to.eql('held');pm.environment.set('v3_qr_attempt_id',d.attempts[0].id);});"]}}]},{"name":"V3 - read QR attempt","request":{"method":"GET","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"}],"url":"{{base_url}}/checkouts/{{v3_qr_checkout_id}}/attempts/{{v3_qr_attempt_id}}"},"event":[{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('attempt remains financially pending',function(){pm.response.to.have.status(200);pm.expect(pm.response.json().data.financialStatus).to.eql('pending');});"]}}]},{"name":"V3 - read reservation","request":{"method":"GET","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"}],"url":"{{base_url}}/checkouts/{{v3_qr_checkout_id}}/attempts/{{v3_qr_attempt_id}}/reservation"},"event":[{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('reservation is held',function(){pm.response.to.have.status(200);pm.expect(pm.response.json().data.reservation.state).to.eql('held');});"]}}]},{"name":"V3 - refresh local QR attempt","request":{"method":"POST","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"},{"key":"Content-Type","value":"application/json"},{"key":"Idempotency-Key","value":"{{key}}"}],"url":"{{base_url}}/checkouts/{{v3_qr_checkout_id}}/attempts/{{v3_qr_attempt_id}}/refresh","body":{"mode":"raw","raw":"{}"}},"event":[{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('local sandbox does not invent payment',function(){pm.response.to.have.status(200);pm.expect(pm.response.json().data.attempts[0].financialStatus).to.eql('pending');});"]}}]},{"name":"V3 - create abandonment checkout","request":{"method":"POST","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"},{"key":"Content-Type","value":"application/json"},{"key":"Idempotency-Key","value":"{{key}}"}],"url":"{{base_url}}/checkouts","body":{"mode":"raw","raw":"{\"items\":[{\"productId\":4,\"quantity\":1}]}"}},"event":[{"listen":"prerequest","script":{"type":"text/javascript","exec":["pm.environment.set('key','postman-v3-create-abandon-'+Date.now());"]}},{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('abandonment checkout created',function(){pm.response.to.have.status(201);pm.environment.set('v3_abandon_checkout_id',pm.response.json().data.id);});"]}}]},{"name":"V3 - abandon open checkout","request":{"method":"POST","header":[{"key":"Authorization","value":"Bearer {{token}}"},{"key":"X-PorSca-Contract-Version","value":"porsca-mobile-api-v3"},{"key":"Accept","value":"application/json"},{"key":"Content-Type","value":"application/json"},{"key":"Idempotency-Key","value":"{{key}}"}],"url":"{{base_url}}/checkouts/{{v3_abandon_checkout_id}}/abandon","body":{"mode":"raw","raw":"{\"reason\":\"Postman local workflow cancelled\"}"}},"event":[{"listen":"prerequest","script":{"type":"text/javascript","exec":["pm.environment.set('key','postman-v3-abandon-'+Date.now());"]}},{"listen":"test","script":{"type":"text/javascript","exec":["pm.test('abandonment is terminal',function(){pm.response.to.have.status(200);pm.expect(pm.response.json().data.state).to.eql('abandoned');});"]}}]}]}
+  ]
+}
